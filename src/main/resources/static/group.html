@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>作业详情 - AI 作业批改</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">AI <span>作业批改</span></div>
+  <nav>
+    <a href="index.html">任务列表</a>
+    <a href="settings.html">模型配置</a>
+  </nav>
+</div>
+
+<div class="container">
+  <div class="row between mb8">
+    <div class="row">
+      <a class="btn secondary sm" id="backLink" href="index.html">← 返回任务</a>
+      <h2 id="groupTitle" style="margin:0 0 0 6px">作业详情</h2>
+      <span id="groupStatus"></span>
+    </div>
+    <div class="row">
+      <button class="secondary sm" id="retryBtn">重新批改</button>
+    </div>
+  </div>
+
+  <div class="card" id="summaryCard"></div>
+  <div class="card" id="errorCard" style="display:none"></div>
+
+  <div class="card">
+    <h2>原图与标注图对比</h2>
+    <div id="pagesBox"><div class="empty">暂无页面</div></div>
+  </div>
+
+  <div class="card">
+    <div class="row between mb8">
+      <h2 style="margin:0">逐题批改结果与人工复核</h2>
+      <div class="row">
+        <span class="muted small" id="reviewHint"></span>
+        <button id="saveReviewBtn">保存复核修改</button>
+      </div>
+    </div>
+    <div id="questionsBox"><div class="empty">加载中...</div></div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+<script>
+const groupId = getQueryId();
+let detail = null;
+let pollTimer = null;
+let loading = false;
+
+async function load() {
+  if (loading) return;
+  loading = true;
+  try {
+    detail = await api('/api/groups/' + groupId);
+    render();
+    schedulePoll();
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    loading = false;
+  }
+}
+
+function render() {
+  const { group, pages, questions } = detail;
+  const taskId = group.taskId;
+  $('#backLink').href = 'task.html?id=' + taskId;
+  $('#groupTitle').textContent = `${group.name}（${group.taskName || '任务 #' + taskId}）`;
+  $('#groupStatus').innerHTML = groupStatusBadge(group.status);
+  $('#retryBtn').disabled = group.status === 'GRADING';
+
+  const scoreText = (group.totalScore ?? '-') + (group.maxScore != null ? ' / ' + group.maxScore : '');
+  $('#summaryCard').innerHTML = `<div class="row" style="gap:22px;flex-wrap:wrap">
+    <div><span class="muted">任务：</span><a href="task.html?id=${taskId}">${esc(group.taskName || ('#' + taskId))}</a></div>
+    <div><span class="muted">页范围：</span>第 ${group.startPageNo}~${group.endPageNo} 页（共 ${group.pageCount} 页）</div>
+    <div><span class="muted">得分：</span><b>${esc(scoreText)}</b></div>
+    <div><span class="muted">题目统计：</span>
+      <span class="pill" style="background:#dcfce7;color:#15803d">正确 ${group.correctCount}</span>
+      <span class="pill" style="background:#fef3c7;color:#b45309">部分正确 ${group.partialCount}</span>
+      <span class="pill" style="background:#fee2e2;color:#b91c1c">错误 ${group.wrongCount}</span>
+      <span class="pill">未作答 ${group.unansweredCount}</span>
+    </div>
+    <div><span class="muted">每份页数：</span>${group.perPaperPages}</div>
+    <div><span class="muted">耗时：</span>${formatDuration(group.elapsedMs)}</div>
+    <div><span class="muted">Token：</span>输入 ${formatTokens(group.inputTokens)} / 输出 ${formatTokens(group.outputTokens)} / 共 ${formatTokens(group.totalTokens)}</div>
+    <div><span class="muted">估算费用：</span><b>${formatCost(group.tokenCost)}</b><span class="muted small">（模型调用 ${group.modelCallCount ?? 0} 次）</span></div>
+  </div>`;
+
+  if (group.status === 'FAILED') {
+    $('#errorCard').style.display = '';
+    $('#errorCard').innerHTML = `<div style="color:var(--danger)"><b>批改失败：</b>${esc(group.errorMessage || '未知原因')}</div>
+      <button class="secondary sm mt8" onclick="retryGroup()">重新批改</button>`;
+  } else if (group.status === 'GRADING' || group.status === 'PENDING') {
+    $('#errorCard').style.display = '';
+    $('#errorCard').innerHTML = '<span class="muted"><span class="spinner"></span> 正在批改中，请稍候...</span>';
+  } else {
+    $('#errorCard').style.display = 'none';
+  }
+
+  // 页面对比
+  if (!pages || pages.length === 0) {
+    $('#pagesBox').innerHTML = '<div class="empty">暂无页面</div>';
+  } else {
+    $('#pagesBox').innerHTML = pages.map(p => `<div class="page-compare">
+      <div class="pane">
+        <div class="title">第 ${p.pageNo} 页 · 原图</div>
+        <img class="zoomable" src="${p.imageUrl}" alt="第${p.pageNo}页原图">
+      </div>
+      <div class="pane">
+        <div class="title">第 ${p.pageNo} 页 · 标注图（留痕）</div>
+        ${p.annotatedUrl ? `<img class="zoomable" src="${p.annotatedUrl}" alt="第${p.pageNo}页标注图">`
+          : '<div class="empty">暂无标注图</div>'}
+      </div>
+    </div>`).join('');
+    bindZoomImages($('#pagesBox'));
+  }
+
+  const disabled = group.status === 'GRADING' || group.status === 'PENDING';
+  $('#saveReviewBtn').disabled = disabled || !(questions && questions.length);
+  $('#reviewHint').textContent = disabled ? '批改完成后可修改' : (questions && questions.length ? `共 ${questions.length} 题，可修改判定/得分/答案后保存` : '');
+
+  if (!questions || questions.length === 0) {
+    $('#questionsBox').innerHTML = '<div class="empty">' + (disabled ? '批改中，暂无结果' : '暂无批改结果') + '</div>';
+    return;
+  }
+  $('#questionsBox').innerHTML = questions.map((q, i) => renderQuestion(q, i, disabled)).join('');
+}
+
+function renderQuestion(q, index, disabled) {
+  const dis = disabled ? 'disabled' : '';
+  const verdictOptions = VERDICTS.map(v =>
+    `<option value="${v}" ${q.verdict === v ? 'selected' : ''}>${v}</option>`).join('');
+  return `<div class="q-card" data-id="${q.id}">
+    <div class="q-head">
+      <span class="q-title">第 ${index + 1} 题</span>
+      <span class="pill">题号 ${esc(q.questionNo || '-')}</span>
+      <span class="pill">ID ${esc(q.questionId || '-')}</span>
+      ${q.questionType ? `<span class="pill">${esc(q.questionType)}</span>` : ''}
+      <span data-verdict-badge>${verdictBadge(q.verdict)}</span>
+      ${q.edited ? '<span class="badge warning">已人工修改</span>' : ''}
+      <span class="muted small">作答页码：第 ${q.pageNo ?? '-'} 页</span>
+    </div>
+    <div class="mb8"><div class="small muted">题干</div><div class="q-text">${esc(q.questionText || '-')}</div></div>
+    <div class="q-grid">
+      <label class="field">
+        <span>标准答案（可修改）</span>
+        <textarea data-field="standardAnswer" ${dis}>${esc(q.standardAnswer || '')}</textarea>
+      </label>
+      <label class="field">
+        <span>学生答案（可修改）</span>
+        <textarea data-field="studentAnswer" ${dis}>${esc(q.studentAnswer || '')}</textarea>
+      </label>
+    </div>
+    <div class="q-grid mt8">
+      <label class="field">
+        <span>判定</span>
+        <select data-field="verdict" ${dis}>${verdictOptions}</select>
+      </label>
+      <div class="row">
+        <label class="field">
+          <span>得分</span>
+          <input type="number" step="0.5" min="0" data-field="answerScore" ${dis}
+            value="${q.answerScore != null ? q.answerScore : ''}" style="width:120px">
+        </label>
+        <label class="field">
+          <span>满分</span>
+          <input type="text" value="${q.questionScore != null ? q.questionScore : '-'}" disabled style="width:100px">
+        </label>
+      </div>
+    </div>
+    <div class="q-grid mt8">
+      <label class="field">
+        <span>作答分析（可修改）</span>
+        <textarea data-field="answerAnalysis" ${dis}>${esc(q.answerAnalysis || '')}</textarea>
+      </label>
+      <label class="field">
+        <span>错因分析（可修改，≤20字）</span>
+        <textarea data-field="errorAnalysis" ${dis}>${esc(q.errorAnalysis || '')}</textarea>
+      </label>
+    </div>
+    ${q.solution ? `<div class="mt8 small muted"><b>解题思路：</b>${esc(q.solution)}</div>` : ''}
+    ${q.gradingSuggestion ? `<div class="mt8 small muted"><b>批改建议：</b>${esc(q.gradingSuggestion)}</div>` : ''}
+  </div>`;
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  const g = detail && detail.group;
+  if (g && (g.status === 'GRADING' || g.status === 'PENDING')) {
+    pollTimer = setTimeout(load, 2500);
+  }
+}
+
+async function retryGroup() {
+  if (!confirm('确定重新批改该份作业吗？将重新调用模型并覆盖当前结果。')) return;
+  try {
+    await api('/api/groups/' + groupId + '/retry', { method: 'POST' });
+    toast('已提交重新批改', 'success');
+    load();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+$('#retryBtn').addEventListener('click', retryGroup);
+
+$('#saveReviewBtn').addEventListener('click', async () => {
+  const items = $$('.q-card').map(card => {
+    const id = Number(card.dataset.id);
+    const val = f => {
+      const el = card.querySelector(`[data-field="${f}"]`);
+      return el ? el.value : null;
+    };
+    const item = {
+      id,
+      standardAnswer: val('standardAnswer'),
+      studentAnswer: val('studentAnswer'),
+      verdict: val('verdict'),
+      errorAnalysis: val('errorAnalysis'),
+      answerAnalysis: val('answerAnalysis')
+    };
+    const scoreRaw = val('answerScore');
+    if (scoreRaw !== null && scoreRaw !== '') {
+      item.answerScore = Number(scoreRaw);
+    }
+    return item;
+  });
+  if (!items.length) { toast('没有可保存的题目', 'error'); return; }
+  const btn = $('#saveReviewBtn');
+  setBusy(btn, true, '保存中...');
+  try {
+    detail = await api('/api/groups/' + groupId + '/review', { method: 'POST', body: { questions: items } });
+    render();
+    toast('复核修改已保存，标注图已更新', 'success');
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    setBusy(btn, false);
+  }
+});
+
+if (!groupId) {
+  document.querySelector('.container').innerHTML = '<div class="card"><div class="empty">缺少作业 id</div></div>';
+} else {
+  load();
+}
+</script>
+</body>
+</html>

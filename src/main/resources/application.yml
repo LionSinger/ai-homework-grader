@@ -1,0 +1,82 @@
+server:
+  port: 8080
+  servlet:
+    encoding:
+      charset: UTF-8
+      force: true
+
+spring:
+  application:
+    name: ai-homework-grader
+  datasource:
+    url: jdbc:h2:file:${grader.data-dir}/db/grader;DB_CLOSE_ON_EXIT=FALSE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: false
+  servlet:
+    multipart:
+      max-file-size: 100MB
+      max-request-size: 500MB
+  jackson:
+    default-property-inclusion: non_null
+    serialization:
+      write-dates-as-timestamps: false
+
+# 独立服务配置（页面可在“模型配置”中覆盖模型参数并持久化到本地 H2）
+grader:
+  # 数据根目录：H2 数据库、上传文件、标注图、导出包都放在这里（Docker 部署挂载 volume）
+  data-dir: ./data
+  grading:
+    # 同时批改的作业组数量
+    concurrency: 2
+    # 单组最大尝试次数（含首次）
+    max-attempts: 2
+    # 重试退避（毫秒）
+    retry-backoff-ms: 2000
+  paper:
+    # 原卷分析最多页数（与现有实现一致）
+    max-pages: 20
+  upload:
+    # 单个 PDF 最多拆页数
+    max-pdf-pages: 100
+  orientation:
+    # 拆页后（分组前）方向纠正：doc_ori 小模型逐页判定 + 整批“找规律”纠偏
+    enabled: true
+    # doc_ori 模型文件路径；留空使用 classpath 内置模型 models/doc_ori/doc_ori.onnx
+    model-path: ""
+    # 低置信阈值：低于该值不参与规律众数统计
+    low-conf: 0.5
+    # 规律复杂度惩罚（越大越保守）
+    lambda: 2.0
+    # 规律周期搜索上限
+    max-period: 24
+  model:
+    # 协议：DASHSCOPE（DashScope 原生多模态）或 OPENAI（OpenAI 兼容 /chat/completions）
+    protocol: DASHSCOPE
+    # DashScope 原生默认端点（会拼接 /multimodal-generation/generation）
+    # 若使用 OpenAI 兼容协议，示例：https://dashscope.aliyuncs.com/compatible-mode/v1
+    base-url: https://dashscope.aliyuncs.com/api/v1
+    api-key: ""
+    model: qwen3-vl-plus
+    # 坐标定位使用的模型；留空表示与批改模型相同
+    location-model: ""
+    temperature: 0.1
+    max-tokens: 8192
+    thinking: false
+    # Token 费用单价（元/百万 tokens），用于每份作业费用统计
+    input-price-per-million: 0.0
+    output-price-per-million: 0.0
+    connect-timeout-seconds: 15
+    # 单次模型调用读超时（秒），多页试卷分析可能需要数分钟
+    read-timeout-seconds: 300
+
+logging:
+  level:
+    com.grader: INFO

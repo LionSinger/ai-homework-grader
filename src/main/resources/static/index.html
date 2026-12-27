@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>任务列表 - AI 作业批改</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">AI <span>作业批改</span></div>
+  <nav>
+    <a href="index.html" class="active">任务列表</a>
+    <a href="settings.html">模型配置</a>
+  </nav>
+</div>
+
+<div class="container">
+  <div class="card">
+    <h2>新建批改任务</h2>
+    <div class="row">
+      <label class="field grow">
+        <span>任务名称</span>
+        <input type="text" id="taskName" placeholder="例如：高一物理第一次作业">
+      </label>
+      <label class="field">
+        <span>每份页数</span>
+        <input type="number" id="perPages" min="1" max="50" value="2" style="width:110px">
+      </label>
+      <button id="createBtn" style="align-self:flex-end">创建任务</button>
+    </div>
+    <div class="muted mt8">每份页数 N 表示：按上传顺序把答卷页每 N 页分为一份作业（作业1、作业2…）。</div>
+  </div>
+
+  <div class="card">
+    <div class="row between mb8">
+      <h2 style="margin:0">任务列表</h2>
+      <div class="row">
+        <input type="text" id="keyword" placeholder="按任务名称搜索" style="width:200px">
+        <button class="secondary sm" id="searchBtn">查询</button>
+      </div>
+    </div>
+    <div id="taskTable"><div class="empty">加载中...</div></div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+<script>
+let polling = null;
+
+async function loadTasks() {
+  const keyword = $('#keyword').value.trim();
+  try {
+    const list = await api('/api/tasks' + (keyword ? '?keyword=' + encodeURIComponent(keyword) : ''));
+    renderTasks(list);
+    schedulePoll(list);
+  } catch (e) {
+    $('#taskTable').innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
+  }
+}
+
+function renderTasks(list) {
+  if (!list || list.length === 0) {
+    $('#taskTable').innerHTML = '<div class="empty">暂无任务，请先创建一个批改任务</div>';
+    return;
+  }
+  const rows = list.map(t => {
+    const progress = t.groupCount > 0
+      ? `${t.gradedCount}/${t.groupCount}` + (t.failedCount > 0 ? `（失败 ${t.failedCount}）` : '')
+      : '-';
+    const percent = t.groupCount > 0 ? Math.round(t.gradedCount * 100 / t.groupCount) : 0;
+    return `<tr>
+      <td>${t.id}</td>
+      <td><a href="task.html?id=${t.id}">${esc(t.name)}</a></td>
+      <td>${t.perPaperPages} 页/份</td>
+      <td>${paperStatusBadge(t.paperStatus)}</td>
+      <td>${taskStatusBadge(t.status)}</td>
+      <td>
+        <div class="row" style="gap:8px">
+          <div class="progressbar"><div style="width:${percent}%"></div></div>
+          <span class="small muted">${esc(progress)}</span>
+        </div>
+      </td>
+      <td>${t.answerPageCount ?? 0}</td>
+      <td class="small muted">${formatTime(t.createdAt)}</td>
+      <td>
+        <a class="btn sm secondary" href="task.html?id=${t.id}">进入详情</a>
+        <button class="sm danger" onclick="deleteTask(${t.id}, '${esc(t.name).replace(/'/g, '')}')">删除</button>
+      </td>
+    </tr>`;
+  }).join('');
+  $('#taskTable').innerHTML = `<table>
+    <thead><tr>
+      <th>ID</th><th>任务名称</th><th>每份页数</th><th>原卷分析</th><th>批改状态</th>
+      <th>进度</th><th>答卷页数</th><th>创建时间</th><th>操作</th>
+    </tr></thead>
+    <tbody>${rows}</tbody>
+  </table>`;
+}
+
+function schedulePoll(list) {
+  clearTimeout(polling);
+  const need = (list || []).some(t => t.status === 'GRADING' || t.paperStatus === 'ANALYZING');
+  if (need) {
+    polling = setTimeout(loadTasks, 3000);
+  }
+}
+
+async function deleteTask(id, name) {
+  if (!confirm(`确定删除任务「${name}」吗？相关上传文件与导出结果会一并删除。`)) return;
+  try {
+    await api('/api/tasks/' + id, { method: 'DELETE' });
+    toast('已删除', 'success');
+    loadTasks();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+$('#createBtn').addEventListener('click', async () => {
+  const name = $('#taskName').value.trim();
+  const perPaperPages = parseInt($('#perPages').value, 10);
+  if (!perPaperPages || perPaperPages < 1) {
+    toast('请填写正确的每份页数', 'error');
+    return;
+  }
+  const btn = $('#createBtn');
+  setBusy(btn, true, '创建中...');
+  try {
+    const task = await api('/api/tasks', { method: 'POST', body: { name, perPaperPages } });
+    location.href = 'task.html?id=' + task.id;
+  } catch (e) {
+    toast(e.message, 'error');
+    setBusy(btn, false);
+  }
+});
+
+$('#searchBtn').addEventListener('click', loadTasks);
+$('#keyword').addEventListener('keydown', e => { if (e.key === 'Enter') loadTasks(); });
+
+loadTasks();
+</script>
+</body>
+</html>

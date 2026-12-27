@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>任务详情 - AI 作业批改</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">AI <span>作业批改</span></div>
+  <nav>
+    <a href="index.html">任务列表</a>
+    <a href="settings.html">模型配置</a>
+  </nav>
+</div>
+
+<div class="container">
+  <div class="row between mb8">
+    <div class="row">
+      <a class="btn secondary sm" href="index.html">← 返回任务列表</a>
+      <h2 id="taskTitle" style="margin:0 0 0 6px">任务详情</h2>
+      <span id="taskStatus"></span>
+    </div>
+    <div class="row">
+      <label class="field" style="flex-direction:row;align-items:center;gap:6px">
+        <span>每份页数</span>
+        <input type="number" id="perPages" min="1" max="50" style="width:80px">
+      </label>
+      <button class="secondary sm" id="savePerPagesBtn">保存</button>
+    </div>
+  </div>
+
+  <!-- 1. 试卷原卷 -->
+  <div class="card">
+    <h2><span class="step">1</span>上传试卷原卷（可选）</h2>
+    <div class="file-drop">
+      <div class="row">
+        <input type="file" id="paperFiles" multiple accept=".jpg,.jpeg,.png,.bmp,.gif,.webp,.pdf,.zip">
+        <button id="uploadPaperBtn">上传并分析</button>
+        <button id="cancelPaperUploadBtn" class="secondary sm" style="display:none">终止方向调整</button>
+      </div>
+      <div class="muted mt8 small">支持图片（多张）、PDF、zip；上传后后台自动进行试卷结构分析（题目树 → 标准答案与批改建议），最多前 20 页。不上传原卷也可以直接批改答卷。</div>
+    </div>
+    <div id="paperInfo" class="mt12"></div>
+  </div>
+
+  <!-- 2. 答卷 -->
+  <div class="card">
+    <h2><span class="step">2</span>上传答卷 <span id="answerModeBadge" class="badge gray"></span></h2>
+    <div class="file-drop">
+      <div class="row">
+        <input type="file" id="answerFiles" multiple accept=".jpg,.jpeg,.png,.bmp,.gif,.webp,.pdf,.zip">
+        <label class="row" style="gap:4px;font-size:13px">
+          <input type="checkbox" id="appendMode"> 追加到已有答卷
+        </label>
+        <button id="uploadAnswerBtn">上传答卷</button>
+        <button id="cancelAnswerUploadBtn" class="secondary sm" style="display:none">终止方向调整</button>
+      </div>
+      <div class="muted mt8 small">点击“上传答卷”后选择「原卷」或「答题卡」：<br>
+        · 原卷：学生在原试卷上作答（走非答题卡模式批改，无需原卷分析）；<br>
+        · 答题卡：学生在答题卡上作答（走答题卡模式批改，需要先上传试卷原卷并完成分析）。<br>
+        支持多张图片、zip 包（按文件名自然排序，拆页后自动方向纠正）、PDF（逐页拆图，拆页后自动方向纠正）；重新上传会清空原有分组与批改结果。</div>
+    </div>
+    <div id="answerInfo" class="mt12"></div>
+  </div>
+
+  <!-- 3. 批改 -->
+  <div class="card">
+    <h2><span class="step">3</span>分组并批改</h2>
+    <div class="row">
+      <div id="groupHint" class="muted grow"></div>
+      <button id="startBtn">开始批改</button>
+    </div>
+    <div id="gradingProgress" class="mt12"></div>
+  </div>
+
+  <!-- 4. 作业列表 -->
+  <div class="card">
+    <h2><span class="step">4</span>作业列表</h2>
+    <div id="groupsBox"><div class="empty">暂无作业</div></div>
+  </div>
+
+  <!-- 5. 导出 -->
+  <div class="card">
+    <h2><span class="step">5</span>打包导出</h2>
+    <div class="row">
+      <button id="exportBtn">导出 ZIP（原图 + 标注图 + 批改明细）</button>
+      <div id="exportInfo" class="grow"></div>
+    </div>
+  </div>
+</div>
+
+<!-- 上传答卷：作答类型选择弹窗 -->
+<div class="modal-mask" id="answerTypeModal" role="dialog" aria-modal="true" aria-labelledby="answerTypeModalTitle">
+  <div class="modal">
+    <h3 id="answerTypeModalTitle">请选择答卷类型</h3>
+    <div class="muted small">选择后将按所选作答类型上传答卷并进行批改</div>
+    <div class="answer-type-options">
+      <button type="button" class="answer-type-btn" id="chooseSamePaperBtn">
+        <span class="answer-type-title">原卷</span>
+        <span class="answer-type-hint">学生在原试卷上作答</span>
+      </button>
+      <button type="button" class="answer-type-btn" id="chooseAnswerSheetBtn">
+        <span class="answer-type-title">答题卡</span>
+        <span class="answer-type-hint">学生在答题卡上作答</span>
+      </button>
+    </div>
+    <div class="row" style="justify-content:flex-end;margin-top:14px">
+      <button type="button" class="secondary" id="cancelAnswerTypeBtn">取消</button>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+<script>
+const taskId = getQueryId();
+let state = { task: null, paper: null, pages: [] };
+let pollTimer = null;
+let loading = false;
+let activeUpload = null;
+
+async function load() {
+  if (loading) return;
+  loading = true;
+  try {
+    const [task, paper, pages] = await Promise.all([
+      api('/api/tasks/' + taskId),
+      api('/api/tasks/' + taskId + '/paper'),
+      api('/api/tasks/' + taskId + '/pages')
+    ]);
+    state = { task, paper, pages };
+    render();
+    schedulePoll();
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    loading = false;
+  }
+}
+
+function render() {
+  const { task, paper, pages } = state;
+  $('#taskTitle').textContent = task.name || ('任务 #' + task.id);
+  $('#taskStatus').innerHTML = taskStatusBadge(task.status);
+  const perInput = $('#perPages');
+  if (document.activeElement !== perInput) perInput.value = task.perPaperPages;
+
+  renderPaper(paper);
+  renderAnswerPages(pages);
+  renderGroups(task);
+  renderExport(task);
+
+  const answerType = task.answerType || 1;
+  const isAnswerSheet = answerType === 2;
+  const paperDone = paper.paperStatus === 'DONE';
+  const needPaperAnalysis = isAnswerSheet && !paperDone;
+  $('#answerModeBadge').textContent = isAnswerSheet ? '答题卡模式' : '原卷模式（非答题卡）';
+  $('#answerModeBadge').className = 'badge ' + (isAnswerSheet ? 'info' : 'gray');
+
+  const isGrading = task.status === 'GRADING';
+  $('#startBtn').disabled = isGrading || pages.length === 0 || needPaperAnalysis;
+  $('#startBtn').innerHTML = isGrading ? '<span class="spinner"></span> 批改中...' : '开始批改';
+  $('#savePerPagesBtn').disabled = isGrading;
+  $('#uploadPaperBtn').disabled = isGrading || paper.paperStatus === 'ANALYZING';
+  $('#uploadAnswerBtn').disabled = isGrading;
+  $('#exportBtn').disabled = isGrading || !(task.groups || []).some(g => g.status === 'GRADED');
+
+  const total = task.answerPageCount || 0;
+  const n = task.perPaperPages || 1;
+  const expected = total > 0 ? Math.ceil(total / n) : 0;
+  if (needPaperAnalysis) {
+    $('#groupHint').textContent = paper.paperStatus === 'ANALYZING'
+      ? '答题卡模式基于原卷分析结果批改：原卷正在分析中，请等待分析完成后开始批改。'
+      : '答题卡模式需要先上传试卷原卷并等待原卷分析完成，才能开始批改。';
+  } else {
+    $('#groupHint').textContent = total > 0
+      ? `当前答卷 ${total} 页，按每份 ${n} 页将分为 ${expected} 份作业（末尾不足 ${n} 页也作为一份）。`
+      : '请先上传答卷。';
+  }
+
+  if (isGrading) {
+    const groups = task.groups || [];
+    const done = groups.filter(g => g.status === 'GRADED' || g.status === 'FAILED').length;
+    const pct = groups.length ? Math.round(done * 100 / groups.length) : 0;
+    $('#gradingProgress').innerHTML = `<div class="row">
+      <div class="progressbar" style="width:260px"><div style="width:${pct}%"></div></div>
+      <span class="muted">已完成 ${done}/${groups.length} 份作业</span>
+      <button class="sm secondary" onclick="cancelGrading()">终止批改</button>
+    </div>`;
+  } else {
+    $('#gradingProgress').innerHTML = '';
+  }
+}
+
+function renderPaper(paper) {
+  const st = paper.paperStatus;
+  let html = `<div class="row">${paperStatusBadge(st)}`;
+  if (st === 'ANALYZING') {
+    html += '<span class="muted"><span class="spinner"></span> 正在分析试卷原卷（两步模型调用，约 1~3 分钟），可稍后刷新...</span>'
+      + ' <button class="secondary sm" onclick="cancelPaperAnalysis()">终止分析</button>';
+  }
+  if (paper.pages && paper.pages.length > 0) {
+    html += `<span class="muted">共 ${paper.pages.length} 页</span>`;
+  }
+  html += '</div>';
+  if (st === 'FAILED') {
+    html += `<div class="mt8" style="color:var(--danger)">分析失败：${esc(paper.paperError || '未知原因')}</div>
+      <button class="secondary sm mt8" onclick="retryPaper()">重新分析</button>`;
+  } else if (st === 'CANCELLED') {
+    html += `<div class="mt8" style="color:var(--warning)">已终止当前试卷分析</div>
+      <button class="secondary sm mt8" onclick="retryPaper()">重新分析</button>`;
+  }
+  if (paper.meta) {
+    const m = paper.meta;
+    html += `<div class="mt8 small muted">试卷：${esc(m.paperTitle || '-')} ｜ 学科：${esc(m.subject || '-')} ｜ 年级：${esc(m.grade || '-')} ｜ 总分：${esc(m.totalScore || '-')} ｜ 题目数：${m.leafCount ?? '-'}</div>`;
+    if (m.warnings && m.warnings.length) {
+      html += `<div class="mt8" style="color:var(--warning);font-size:12px">提示：${m.warnings.map(esc).join('；')}</div>`;
+    }
+  }
+  if (paper.questions && paper.questions.length) {
+    html += `<details class="mt8"><summary style="cursor:pointer">查看试卷分析题目清单（${paper.questions.length} 题）</summary>
+      <div class="paper-q-list mt8">` +
+      paper.questions.map((q, i) => `<div class="paper-q">
+        <div class="meta">#${i + 1} ｜ 题号 ${esc(q.questionNo || '-')} ｜ 类型 ${esc(q.questionType || '-')} ｜ 满分 ${esc(q.score || '-')} ｜ 第 ${q.pageNo ?? '-'} 页</div>
+        <div><b>题干：</b>${esc(q.questionText || '')}</div>
+        <div><b>标准答案：</b>${esc(q.standardAnswer || '')}</div>
+        ${q.gradingSuggestion ? `<div class="muted small"><b>批改建议：</b>${esc(q.gradingSuggestion)}</div>` : ''}
+      </div>`).join('') + '</div></details>';
+  }
+  if (paper.pages && paper.pages.length) {
+    html += '<div class="thumb-list">' + paper.pages.map(p =>
+      `<div class="thumb-item"><img class="zoomable" src="${p.imageUrl}" alt="原卷第${p.pageNo}页"><div class="cap">原卷第 ${p.pageNo} 页</div></div>`
+    ).join('') + '</div>';
+  }
+  $('#paperInfo').innerHTML = html;
+  bindZoomImages($('#paperInfo'));
+}
+
+function renderAnswerPages(pages) {
+  if (!pages.length) {
+    $('#answerInfo').innerHTML = '<div class="muted">尚未上传答卷</div>';
+    return;
+  }
+  $('#answerInfo').innerHTML = `<div class="muted">共 ${pages.length} 页答卷</div>
+    <div class="thumb-list">` + pages.map(p =>
+      `<div class="thumb-item"><img class="zoomable" src="${p.imageUrl}" alt="答卷第${p.pageNo}页"><div class="cap">第 ${p.pageNo} 页</div></div>`
+    ).join('') + '</div>';
+  bindZoomImages($('#answerInfo'));
+}
+
+function renderGroups(task) {
+  const groups = task.groups || [];
+  if (!groups.length) {
+    $('#groupsBox').innerHTML = '<div class="empty">尚未生成作业，上传答卷后点击“开始批改”</div>';
+    return;
+  }
+  const rows = groups.map(g => {
+    const score = (g.totalScore ?? '-') + (g.maxScore != null ? ' / ' + g.maxScore : '');
+    return `<tr>
+      <td><a href="group.html?id=${g.id}"><b>${esc(g.name)}</b></a></td>
+      <td>第 ${g.startPageNo}~${g.endPageNo} 页（${g.pageCount} 页）</td>
+      <td>${groupStatusBadge(g.status)}</td>
+      <td>${esc(score)}</td>
+      <td class="small">
+        <div>${formatDuration(g.elapsedMs)}</div>
+        <div class="muted" title="输入 ${formatTokens(g.inputTokens)} / 输出 ${formatTokens(g.outputTokens)} tokens，模型调用 ${g.modelCallCount ?? 0} 次">${formatTokens(g.totalTokens)} tokens ｜ ${formatCost(g.tokenCost)}</div>
+      </td>
+      <td>
+        <span class="pill" style="background:#dcfce7;color:#15803d">对 ${g.correctCount}</span>
+        <span class="pill" style="background:#fef3c7;color:#b45309">半 ${g.partialCount}</span>
+        <span class="pill" style="background:#fee2e2;color:#b91c1c">错 ${g.wrongCount}</span>
+        <span class="pill">未答 ${g.unansweredCount}</span>
+      </td>
+      <td>
+        <a class="btn sm secondary" href="group.html?id=${g.id}">查看 / 复核</a>
+        <button class="sm secondary" onclick="retryGroup(${g.id})" ${g.status === 'GRADING' ? 'disabled' : ''}>重新批改</button>
+      </td>
+    </tr>`;
+  }).join('');
+  const failNotes = groups.filter(g => g.status === 'FAILED' && g.errorMessage)
+    .map(g => `<div class="small" style="color:var(--danger)">${esc(g.name)} 失败：${esc(g.errorMessage)}</div>`).join('');
+  $('#groupsBox').innerHTML = `<table>
+    <thead><tr><th>作业</th><th>答卷页范围</th><th>状态</th><th>得分/满分</th><th>耗时 / Token费用</th><th>题目统计</th><th>操作</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table>` + failNotes;
+}
+
+function renderExport(task) {
+  const exp = task.export;
+  if (!exp) {
+    $('#exportInfo').innerHTML = '<span class="muted">尚未导出</span>';
+    return;
+  }
+  if (exp.status === 'DONE') {
+    $('#exportInfo').innerHTML = `<span class="badge success">已生成</span>
+      <a class="btn sm" href="/api/tasks/${taskId}/export/download">下载 ${esc(exp.fileName || 'zip')}</a>
+      <span class="muted small">${formatBytes(exp.sizeBytes)} ｜ ${formatTime(exp.createdAt)}</span>`;
+  } else if (exp.status === 'FAILED') {
+    $('#exportInfo').innerHTML = `<span class="badge danger">导出失败</span>
+      <span class="muted small">${esc(exp.error || '')}</span>`;
+  } else {
+    $('#exportInfo').innerHTML = '<span class="muted"><span class="spinner"></span> 正在生成导出包...</span>';
+  }
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  const { task } = state;
+  if (task && (task.status === 'GRADING' || task.paperStatus === 'ANALYZING')) {
+    pollTimer = setTimeout(load, 2500);
+  }
+}
+
+async function retryPaper() {
+  try {
+    await api('/api/tasks/' + taskId + '/paper/retry', { method: 'POST' });
+    toast('已重新触发原卷分析', 'success');
+    load();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+async function cancelPaperAnalysis() {
+  if (!confirm('确定终止当前试卷分析吗？')) return;
+  try {
+    await api('/api/tasks/' + taskId + '/paper/cancel', { method: 'POST' });
+    toast('已终止试卷分析', 'success');
+    load();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+async function cancelGrading() {
+  if (!confirm('确定终止当前批改吗？未开始的作业会标记为已终止，已完成结果保留。')) return;
+  try {
+    await api('/api/tasks/' + taskId + '/grading/cancel', { method: 'POST' });
+    toast('已终止批改', 'success');
+    load();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+function hasZipOrPdf(files) {
+  return files.some(f => /\.(pdf|zip)$/i.test(f.name || ''));
+}
+
+function beginUpload(files, cancelBtn) {
+  activeUpload = { controller: new AbortController(), cancelBtn };
+  cancelBtn.style.display = hasZipOrPdf(files) ? '' : 'none';
+  return activeUpload.controller.signal;
+}
+
+function endUpload() {
+  if (activeUpload) {
+    activeUpload.cancelBtn.style.display = 'none';
+    activeUpload = null;
+  }
+}
+
+async function cancelDirectionAdjustment() {
+  if (!activeUpload) return;
+  const controller = activeUpload.controller;
+  controller.abort();
+  try {
+    await api('/api/tasks/' + taskId + '/orientation/cancel', { method: 'POST' });
+  } catch (e) {
+    // 忽略：终止标记接口失败不影响前端中止显示
+  }
+  toast('已终止方向调整，未处理页面保持原方向', 'success');
+  setTimeout(load, 1200);
+}
+
+$('#cancelPaperUploadBtn').addEventListener('click', cancelDirectionAdjustment);
+$('#cancelAnswerUploadBtn').addEventListener('click', cancelDirectionAdjustment);
+
+async function retryGroup(groupId) {
+  if (!confirm('确定重新批改该份作业吗？将重新调用模型并覆盖当前结果。')) return;
+  try {
+    await api('/api/groups/' + groupId + '/retry', { method: 'POST' });
+    toast('已提交重新批改', 'success');
+    load();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+$('#uploadPaperBtn').addEventListener('click', async () => {
+  const files = Array.from($('#paperFiles').files || []);
+  if (!files.length) { toast('请选择试卷原卷文件', 'error'); return; }
+  const btn = $('#uploadPaperBtn');
+  const signal = beginUpload(files, $('#cancelPaperUploadBtn'));
+  setBusy(btn, true, '上传中...');
+  try {
+    await uploadFiles(`/api/tasks/${taskId}/paper`, files, {}, signal);
+    toast('原卷已上传，开始分析', 'success');
+    $('#paperFiles').value = '';
+    load();
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    toast(e.message, 'error');
+  } finally {
+    endUpload();
+    setBusy(btn, false);
+  }
+});
+
+$('#uploadAnswerBtn').addEventListener('click', () => {
+  openAnswerTypeModal();
+});
+
+function openAnswerTypeModal() {
+  $('#answerTypeModal').classList.add('show');
+}
+
+function closeAnswerTypeModal() {
+  $('#answerTypeModal').classList.remove('show');
+}
+
+$('#cancelAnswerTypeBtn').addEventListener('click', closeAnswerTypeModal);
+$('#answerTypeModal').addEventListener('click', (e) => {
+  if (e.target === $('#answerTypeModal')) closeAnswerTypeModal();
+});
+$('#chooseSamePaperBtn').addEventListener('click', () => {
+  closeAnswerTypeModal();
+  uploadAnswers(1);
+});
+$('#chooseAnswerSheetBtn').addEventListener('click', () => {
+  closeAnswerTypeModal();
+  uploadAnswers(2);
+});
+
+async function uploadAnswers(answerType) {
+  const files = Array.from($('#answerFiles').files || []);
+  if (!files.length) { toast('请选择答卷文件', 'error'); return; }
+  const append = $('#appendMode').checked;
+  if (!append && state.pages.length > 0) {
+    if (!confirm('重新上传将替换已有答卷并清空现有分组与批改结果，是否继续？')) return;
+  }
+  const btn = $('#uploadAnswerBtn');
+  const signal = beginUpload(files, $('#cancelAnswerUploadBtn'));
+  setBusy(btn, true, '上传中...');
+  try {
+    const res = await uploadFiles(`/api/tasks/${taskId}/answers`, files, {
+      append: String(append),
+      answerType: String(answerType)
+    }, signal);
+    toast(`已上传，当前答卷共 ${res.answerPageCount} 页`, 'success');
+    $('#answerFiles').value = '';
+    load();
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    toast(e.message, 'error');
+  } finally {
+    endUpload();
+    setBusy(btn, false);
+  }
+}
+
+$('#savePerPagesBtn').addEventListener('click', async () => {
+  const perPaperPages = parseInt($('#perPages').value, 10);
+  if (!perPaperPages || perPaperPages < 1) { toast('请填写正确的每份页数', 'error'); return; }
+  try {
+    await api('/api/tasks/' + taskId, { method: 'PUT', body: { perPaperPages } });
+    toast('已保存', 'success');
+    load();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+});
+
+$('#startBtn').addEventListener('click', async () => {
+  if (!confirm('确定开始批改吗？将按每份页数分组并逐份调用模型批改。')) return;
+  const btn = $('#startBtn');
+  setBusy(btn, true, '提交中...');
+  try {
+    const res = await api('/api/tasks/' + taskId + '/start', { method: 'POST' });
+    toast(`已生成 ${res.groupCount} 份作业，开始批改`, 'success');
+    load();
+  } catch (e) {
+    toast(e.message, 'error');
+    setBusy(btn, false);
+  }
+});
+
+$('#exportBtn').addEventListener('click', async () => {
+  const btn = $('#exportBtn');
+  setBusy(btn, true, '正在打包...');
+  try {
+    const res = await api('/api/tasks/' + taskId + '/export', { method: 'POST' });
+    toast('导出完成：' + (res.fileName || 'zip'), 'success');
+    load();
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    setBusy(btn, false);
+  }
+});
+
+if (!taskId) {
+  document.querySelector('.container').innerHTML = '<div class="card"><div class="empty">缺少任务 id</div></div>';
+} else {
+  load();
+}
+</script>
+</body>
+</html>
