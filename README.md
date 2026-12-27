@@ -181,7 +181,52 @@ docker run -d --name ai-homework-grader \
 | 厂商 SDK | JDK HttpClient，同时支持 DashScope 原生与 OpenAI 兼容协议 |
 | 班级/学生/学号体系 | 移除，作业按顺序编号（作业1、作业2…） |
 
-## 九、测试与验证
+## 九、测试样例与批改效果
+
+仓库内置两份端到端测试样例，覆盖「答题卡模式」与「同卷模式」两种典型场景，包含输入图片与最新批改结果产物（逐题明细 JSON、标注图）。
+
+| 样例 | 作答类型 | 每份页数 | 原卷 / 答卷页数 | 题目数 | 得分 / 满分 | 模型调用 | 示例目录 |
+|---|---|---|---:|---:|---:|---:|---|
+| 英语-18 | 答题卡模式（2） | 2 | 15 / 2 | 67 | 117 / 150 | 12 次 | [`samples/english-18/`](samples/english-18/) |
+| 数学 | 同卷模式（1） | 4 | 0 / 4 | 27 | 150 / 150 | 5 次 | [`samples/math/`](samples/math/) |
+
+> 批改结果依赖模型配置与模型输出，以下为 `2026-12-27` 本地运行的参考效果，不是固定期望值。样例图片已去除 EXIF；数学首页左上角个人信息已模糊遮挡。
+
+### 英语-18（答题卡模式）
+
+- 批改时间：`2026-12-27 21:45:17`
+- 题目统计：67 题，正确 47 / 部分正确 0 / 错误 20 / 未作答 0
+- 目录内容：`paper/`（15 页原卷）、`answers/`（2 页答题卡）、`results/grading.json`（逐题明细）、`results/annotated/`（2 页标注图）
+
+| 原卷首页 | 答卷首页 | 批改标注图（第 1 页） |
+|:---:|:---:|:---:|
+| <img src="samples/english-18/paper/page-01.jpg" width="250"> | <img src="samples/english-18/answers/page-01.jpg" width="250"> | <img src="samples/english-18/results/annotated/page-01.jpg" width="250"> |
+
+- [查看批改明细 JSON](samples/english-18/results/grading.json)
+- [查看全部标注图](samples/english-18/results/annotated/)
+- [查看样例说明](samples/english-18/README.md)
+
+### 数学（同卷模式）
+
+- 批改时间：`2026-12-27 16:33:49`
+- 题目统计：27 题，正确 27 / 部分正确 0 / 错误 0 / 未作答 0
+- 目录内容：`answers/`（4 页答卷）、`results/grading.json`（逐题明细）、`results/annotated/`（4 页标注图）
+
+| 答卷首页 | 批改标注图（第 1 页） | 批改标注图（第 4 页） |
+|:---:|:---:|:---:|
+| <img src="samples/math/answers/page-01.jpg" width="250"> | <img src="samples/math/results/annotated/page-01.jpg" width="250"> | <img src="samples/math/results/annotated/page-04.jpg" width="250"> |
+
+- [查看批改明细 JSON](samples/math/results/grading.json)
+- [查看全部标注图](samples/math/results/annotated/)
+- [查看样例说明](samples/math/README.md)
+
+### 样例复用方式
+
+1. 按对应样例 README 创建任务（设置任务名称、每份页数、作答类型）。
+2. 上传 `paper/`（如有）与 `answers/` 中的图片并开始批改。
+3. 将新批改结果与 `results/grading.json`、`results/annotated/` 中的参考结果对照。
+
+## 十、测试与验证
 
 ```bash
 mvn test
