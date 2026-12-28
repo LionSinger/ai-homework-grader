@@ -1,5 +1,6 @@
 package com.grader.answercard;
 
+import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
 import lombok.RequiredArgsConstructor;
@@ -29,7 +30,7 @@ public class ChoiceQuestionLocator {
         List<String> promptIds = promptQuestionIds == null || promptQuestionIds.isEmpty()
                 ? questionIds : promptQuestionIds;
         try {
-            JSONArray blocks = analyzeStructure(card, promptIds);
+            JSONArray blocks = analyzeStructure(card, promptIds, "题号定位");
             if (blocks == null || blocks.isEmpty()) {
                 log.warn("[答题卡/题号定位] 版面结构为空，跳过选择题题号定位");
                 return Map.of();
@@ -38,7 +39,7 @@ public class ChoiceQuestionLocator {
             if (!needsReanalyze(blocks, questionIds, outcome)) {
                 return outcome.getBoxes();
             }
-            JSONArray retried = analyzeStructure(card, promptIds);
+            JSONArray retried = analyzeStructure(card, promptIds, "题号定位-重分析");
             if (retried == null || retried.isEmpty()) {
                 return outcome.getBoxes();
             }
@@ -59,6 +60,35 @@ public class ChoiceQuestionLocator {
         }
     }
 
+    /**
+     * 从涂卡区版面结构得出结构格子数，作为选择题数量切分边界。
+     *
+     * <p>独立服务为单任务批改，不做跨线程选举：直接采用本作业一次结构分析的格子数；
+     * 结构分析失败或结果为空返回 {@code null}，调用方回退「数选择题区 / 填涂条数」。</p>
+     *
+     * @param card    涂卡区图像
+     * @param seedIds 涂卡区已提取的填涂题号（按阅读顺序），为空时无法分析
+     * @return 结构格子数；无法分析时返回 {@code null}
+     */
+    public Integer countCardCells(AnswerCardImage card, List<String> seedIds) {
+        if (card == null || seedIds == null || seedIds.isEmpty()) {
+            return null;
+        }
+        try {
+            JSONArray blocks = analyzeStructure(card, seedIds, "题数统计");
+            if (blocks == null || blocks.isEmpty()) {
+                log.warn("[答题卡/题号定位] 涂卡区结构为空，无法得出题数");
+                return null;
+            }
+            int cells = CardGridLocator.countCells(blocks);
+            log.info("[答题卡/题号定位] 涂卡区结构格子数={}, 填涂题号数={}", cells, seedIds.size());
+            return cells > 0 ? cells : null;
+        } catch (Exception e) {
+            log.warn("[答题卡/题号定位] 涂卡区结构格子数分析失败: {}", e.getMessage());
+            return null;
+        }
+    }
+
     private boolean needsReanalyze(JSONArray blocks, List<String> questionIds, CardGridLocator.LocateOutcome outcome) {
         int cells = CardGridLocator.countCells(blocks);
         if (cells != questionIds.size()) {
@@ -73,24 +103,35 @@ public class ChoiceQuestionLocator {
         return false;
     }
 
-    private JSONArray analyzeStructure(AnswerCardImage card, List<String> questionIds) {
+    private JSONArray analyzeStructure(AnswerCardImage card, List<String> questionIds, String scene) {
+        String qfirst = questionIds.isEmpty() ? "" : questionIds.get(0);
+        String qlast = questionIds.isEmpty() ? "" : questionIds.get(questionIds.size() - 1);
         String prompt = PromptResources.ANSWER_CARD_STRUCTURE
                 .replace("{qcount}", String.valueOf(questionIds.size()))
-                .replace("{qfirst}", questionIds.get(0))
-                .replace("{qlast}", questionIds.get(questionIds.size() - 1));
+                .replace("{qfirst}", qfirst)
+                .replace("{qlast}", qlast);
+        log.info("[答题卡/版面结构] 开始分析：场景={}, qcount={}, qfirst={}, qlast={}, card={}x{}, cropOrigin=({},{}), 页面={}x{}",
+                scene, questionIds.size(), qfirst, qlast,
+                card.getCardPixelWidth(), card.getCardPixelHeight(),
+                card.getCropX(), card.getCropY(), card.getPageWidth(), card.getPageHeight());
         JSONObject response = visionJsonClient.invoke(prompt, ImageToolbox.toJpegDataUri(card.getColorCard()),
                 obj -> {
                     JSONArray blocks = obj.getJSONArray("blocks");
                     return blocks != null && !blocks.isEmpty();
                 });
         if (response == null) {
+            log.warn("[答题卡/版面结构] 模型未返回可用结构：场景={}, qcount={}, qfirst={}, qlast={}",
+                    scene, questionIds.size(), qfirst, qlast);
             return null;
         }
         JSONArray blocks = response.getJSONArray("blocks");
         if (blocks == null) {
             blocks = response.getJSONArray(VisionJsonClient.UNNAMED_ARRAY_KEY);
         }
-        log.info("[答题卡/题号定位] 版面结构分析完成，块数={}", blocks == null ? 0 : blocks.size());
+        log.info("[答题卡/版面结构] 模型原始响应：场景={}, response={}", scene, JSON.toJSONString(response));
+        log.info("[答题卡/版面结构] 分析完成：场景={}, 块数={}, 声明总格数={}, blocks={}",
+                scene, blocks == null ? 0 : blocks.size(),
+                CardGridLocator.countCells(blocks), JSON.toJSONString(blocks));
         return blocks;
     }
 }

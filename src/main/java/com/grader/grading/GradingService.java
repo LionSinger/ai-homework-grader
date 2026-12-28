@@ -3,6 +3,8 @@ package com.grader.grading;
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONObject;
 import com.grader.answercard.AnswerCardContext;
+import com.grader.answercard.AnswerCardCrop;
+import com.grader.answercard.AnswerCardLayout;
 import com.grader.answercard.AnswerCardProcessor;
 import com.grader.answercard.ImageToolbox;
 import com.grader.common.BizException;
@@ -45,8 +47,10 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executor;
 
 /**
@@ -339,11 +343,20 @@ public class GradingService {
             checkCancelled(taskId, token);
         }
 
-        List<GradeItem> items = callGradingModel(paperBased, index, pagePaths, pageCount, cardContext);
-        checkCancelled(taskId, token);
+        List<GradeItem> items;
         if (paperBased) {
+            // 答题卡模式优先按区块分路批改（涂卡选择题 / 区块裁切 / 剩余题目）；
+            // 不适用分路（未检出可用版面）或分路全部失败时回退单次整卷批改
+            items = tryGradeByRoutes(taskId, token, index, pagePaths, pageCount, cardContext);
+            if (items == null) {
+                items = callGradingModel(true, index, pagePaths, pageCount, cardContext);
+            }
+            checkCancelled(taskId, token);
             items = reconcileWithPaper(index, items, pageCount);
             applyChoiceAnswers(items, cardContext);
+            checkCancelled(taskId, token);
+        } else {
+            items = callGradingModel(false, index, pagePaths, pageCount, cardContext);
             checkCancelled(taskId, token);
         }
 
@@ -506,10 +519,10 @@ public class GradingService {
     }
 
     /**
-     * 涂卡区填涂答案作为选择题批改的权威依据：回填学生作答并按标准答案判分
-     * （避免通用视觉模型读不出气泡卡导致整段选择题未作答）。
+     * 涂卡区填涂答案作为选择题学生作答的回填依据（避免通用视觉模型读不出气泡卡导致整段选择题未作答）。
+     * 对错判定、得分与错因直接采用模型结果中的 is_correct，不再在本地用标准答案字符串比对。
      */
-    private void applyChoiceAnswers(List<GradeItem> items, AnswerCardContext cardContext) {
+    static void applyChoiceAnswers(List<GradeItem> items, AnswerCardContext cardContext) {
         if (items == null || cardContext == null || cardContext.getChoiceAnswers().isEmpty()) {
             return;
         }
@@ -530,34 +543,8 @@ public class GradingService {
                 continue;
             }
             item.setStudentAnswer(studentAnswer);
-            item.setVerdict(Statuses.VERDICT_WRONG);
-            item.setIsCorrect(0);
-            item.setErrorAnalysis("");
             if (StringUtils.isBlank(item.getAnswerAnalysis())) {
-                item.setAnswerAnalysis("选择题按涂卡区填涂答案自动判分");
-            }
-            String standard = normalizeChoiceLetters(item.getStandardAnswer());
-            double fullScore = item.getQuestionScore() == null ? 0 : item.getQuestionScore();
-            if (standard.isEmpty()) {
-                item.setVerdict(Statuses.VERDICT_PARTIAL);
-                item.setIsCorrect(2);
-                item.setErrorAnalysis("");
-            } else if (standard.equals(studentAnswer)) {
-                item.setVerdict(Statuses.VERDICT_CORRECT);
-                item.setIsCorrect(1);
-                item.setAnswerScore(fullScore);
-                item.setErrorAnalysis("");
-            } else {
-                boolean multi = standard.length() > 1 || studentAnswer.length() > 1;
-                boolean overlap = standard.chars().anyMatch(c -> studentAnswer.indexOf(c) >= 0);
-                if (multi && overlap) {
-                    item.setVerdict(Statuses.VERDICT_PARTIAL);
-                    item.setIsCorrect(2);
-                    item.setAnswerScore(round2(fullScore / 2));
-                } else {
-                    item.setAnswerScore(0.0);
-                }
-                item.setErrorAnalysis("答案错误（正确答案：" + standard + "）");
+                item.setAnswerAnalysis("学生作答来自涂卡区填涂结果");
             }
             applied++;
         }
@@ -587,20 +574,315 @@ public class GradingService {
     }
 
     private List<Map<String, Object>> buildQuestionListPayload(PaperQuestionIndex index) {
+        return buildQuestionListPayload(index.items(), null);
+    }
+
+    private List<Map<String, Object>> buildQuestionListPayload(List<PaperQuestionIndex.Item> items, Double missingScore) {
         List<Map<String, Object>> list = new ArrayList<>();
-        for (PaperQuestionIndex.Item item : index.items()) {
+        for (PaperQuestionIndex.Item item : items) {
             Map<String, Object> q = new LinkedHashMap<>();
             q.put("question_id", item.getQuestionId());
             q.put("question_no", item.getQuestionNo());
             q.put("question_text", item.getQuestionText());
             q.put("question_type", item.getQuestionType());
-            q.put("question_score", item.getScore());
+            q.put("question_score", StringUtils.isNotBlank(item.getScore()) ? item.getScore() : missingScore);
             q.put("standard_answer", item.getStandardAnswer());
             q.put("solution", item.getSolution());
             q.put("grading_suggestion", item.getGradingSuggestion());
             list.add(q);
         }
         return list;
+    }
+
+    /**
+     * 答题卡分路批改：按「涂卡区选择题 / 选择题区裁切 / 填空题区裁切 / 剩余题目」拆分题目，
+     * 分别以纯文本、对应裁切图、全部作答页调用模型，合并结果。
+     *
+     * <p>参考既有答题卡流程：前两路失败时该组题目降级到「剩余题目」整页批改；
+     * 全部失败或无可用版面时返回 {@code null}，由调用方回退单次整卷批改。</p>
+     */
+    private List<GradeItem> tryGradeByRoutes(Long taskId, FlowCancelService.CancelToken token,
+                                             PaperQuestionIndex index, List<String> pagePaths,
+                                             int pageCount, AnswerCardContext cardContext) {
+        if (index == null || cardContext == null) {
+            return null;
+        }
+        AnswerCardLayout layout = cardContext.layoutOfPage(1);
+        if (layout == null || layout.isEmpty()) {
+            return null;
+        }
+        int pageNumber = cardContext.getPageNumber() == null ? 1 : cardContext.getPageNumber();
+        RouteSplit split = splitRouteLeaves(index.items(), cardContext.getChoiceCount(),
+                cardContext.getBlankCount(), cardContext.getChoiceAnswers().keySet());
+        if (split.cardChoice().isEmpty() && split.choiceCrop().isEmpty()
+                && split.blankCrop().isEmpty() && split.remaining().isEmpty()) {
+            return null;
+        }
+        List<GradeItem> merged = new ArrayList<>();
+        List<PaperQuestionIndex.Item> degraded = new ArrayList<>();
+        int calls = 0;
+
+        // 1. 涂卡区选择题：纯文本（题干 + 标准答案 + 涂卡选项），不传图片
+        if (!split.cardChoice().isEmpty()) {
+            checkCancelled(taskId, token);
+            calls++;
+            Double cardScore = layout.getChoiceScore();
+            String prompt = GradingPrompts.buildRoutePrompt("涂卡区选择题",
+                    buildRoutePayload(split.cardChoice(), cardScore),
+                    buildCardAnswersJson(split.cardChoice(), cardContext.getChoiceAnswers()), false);
+            List<GradeItem> part = callRoute("涂卡区选择题", prompt, List.of(),
+                    split.cardChoice(), degraded, pageNumber);
+            applyBlockScore(part, split.cardChoice(), cardScore);
+            merged.addAll(part);
+            checkCancelled(taskId, token);
+        }
+
+        // 2. 区块裁切：非涂卡选择题区 / 填空题区各一次（传对应裁切图）；缺裁切块时降级到剩余题目
+        if (!split.choiceCrop().isEmpty()) {
+            if (layout.getChoice() != null) {
+                checkCancelled(taskId, token);
+                calls++;
+                merged.addAll(callCropRoute("选择题区", split.choiceCrop(), layout.getChoice(),
+                        layout.getChoiceScore(), pageNumber, degraded));
+            } else {
+                degraded.addAll(split.choiceCrop());
+            }
+        }
+        if (!split.blankCrop().isEmpty()) {
+            if (layout.getBlank() != null) {
+                checkCancelled(taskId, token);
+                calls++;
+                merged.addAll(callCropRoute("填空题区", split.blankCrop(), layout.getBlank(),
+                        layout.getBlankScore(), pageNumber, degraded));
+            } else {
+                degraded.addAll(split.blankCrop());
+            }
+        }
+
+        // 3. 剩余题目 + 前两路降级的题目：全部作答页（左上角标注「第X页」）
+        List<PaperQuestionIndex.Item> remaining = new ArrayList<>(split.remaining());
+        remaining.addAll(degraded);
+        if (!remaining.isEmpty()) {
+            checkCancelled(taskId, token);
+            calls++;
+            List<String> images = stampPageMarks(pagePaths);
+            String prompt = GradingPrompts.buildRoutePrompt("剩余题目",
+                    buildRoutePayload(remaining, null), null, true);
+            List<GradeItem> part = callRoute("剩余题目", prompt, images, remaining, null, null);
+            if (part.isEmpty()) {
+                log.warn("[分路批改] 剩余题目无结果，重试一次：taskId={}, 题数={}", taskId, remaining.size());
+                part = callRoute("剩余题目", prompt, images, remaining, null, null);
+            }
+            normalizeRoutePageNumbers(part, pageCount);
+            merged.addAll(part);
+            checkCancelled(taskId, token);
+        }
+
+        if (merged.isEmpty()) {
+            log.warn("[分路批改] 所有分路均无有效结果，回退单次整卷批改：taskId={}", taskId);
+            return null;
+        }
+        log.info("[分路批改] 完成：taskId={}, 涂卡选择={}, 选择裁切={}, 填空裁切={}, 剩余={}, 降级={}, 调用={}次, 合并题数={}",
+                taskId, split.cardChoice().size(), split.choiceCrop().size(), split.blankCrop().size(),
+                split.remaining().size(), degraded.size(), calls, merged.size());
+        return merged;
+    }
+
+    private List<GradeItem> callCropRoute(String routeName, List<PaperQuestionIndex.Item> leaves,
+                                          AnswerCardCrop crop, Double blockScore, int pageNumber,
+                                          List<PaperQuestionIndex.Item> degraded) {
+        String prompt = GradingPrompts.buildRoutePrompt(routeName,
+                buildRoutePayload(leaves, blockScore), null, false);
+        List<String> images = List.of(ImageToolbox.toJpegDataUri(crop.getModelImage()));
+        List<GradeItem> part = callRoute(routeName, prompt, images, leaves, degraded, pageNumber);
+        applyBlockScore(part, leaves, blockScore);
+        return part;
+    }
+
+    private List<GradeItem> callRoute(String routeName, String prompt, List<String> images,
+                                      List<PaperQuestionIndex.Item> onFail,
+                                      List<PaperQuestionIndex.Item> degraded, Integer forcePageNumber) {
+        if (StringUtils.isBlank(prompt)) {
+            log.warn("[分路批改] {} 提示词为空", routeName);
+            addDegraded(degraded, onFail);
+            return List.of();
+        }
+        try {
+            ChatResult result = modelClient.chat(GradingPrompts.ROUTE_SYSTEM, prompt, images);
+            List<GradeItem> part = GradingResultParser.parse(result.getContent(), true);
+            if (part.isEmpty()) {
+                log.warn("[分路批改] {} 无有效结果", routeName);
+                addDegraded(degraded, onFail);
+                return List.of();
+            }
+            if (forcePageNumber != null) {
+                part.forEach(item -> item.setPageNumber(forcePageNumber));
+            }
+            log.info("[分路批改] {} 题数={}, 图片={}张", routeName, part.size(), images.size());
+            return part;
+        } catch (FlowCancelledException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("[分路批改] {} 调用失败，题目降级到整页批改：{}", routeName, e.getMessage());
+            addDegraded(degraded, onFail);
+            return List.of();
+        }
+    }
+
+    private String buildRoutePayload(List<PaperQuestionIndex.Item> leaves, Double missingScore) {
+        if (leaves == null || leaves.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("questions", buildQuestionListPayload(leaves, missingScore));
+        return JSON.toJSONString(root);
+    }
+
+    private static String buildCardAnswersJson(List<PaperQuestionIndex.Item> leaves,
+                                               Map<String, String> cardAnswers) {
+        if (leaves == null || leaves.isEmpty() || cardAnswers == null || cardAnswers.isEmpty()) {
+            return null;
+        }
+        Map<String, String> out = new LinkedHashMap<>();
+        for (PaperQuestionIndex.Item leaf : leaves) {
+            String answer = cardAnswers.get(leaf.getQuestionId());
+            if (StringUtils.isNotBlank(answer)) {
+                out.put(leaf.getQuestionId(), answer);
+            }
+        }
+        return out.isEmpty() ? null : JSON.toJSONString(out);
+    }
+
+    private static void applyBlockScore(List<GradeItem> part, List<PaperQuestionIndex.Item> leaves,
+                                        Double blockScore) {
+        if (blockScore == null || blockScore <= 0 || part == null || part.isEmpty()
+                || leaves == null || leaves.isEmpty()) {
+            return;
+        }
+        Map<String, PaperQuestionIndex.Item> byId = new LinkedHashMap<>();
+        for (PaperQuestionIndex.Item leaf : leaves) {
+            byId.putIfAbsent(leaf.getQuestionId(), leaf);
+        }
+        for (GradeItem item : part) {
+            PaperQuestionIndex.Item leaf = byId.get(item.getQuestionId());
+            if (leaf != null && StringUtils.isBlank(leaf.getScore())) {
+                item.setQuestionScore(blockScore);
+            }
+        }
+    }
+
+    private static void addDegraded(List<PaperQuestionIndex.Item> degraded,
+                                    List<PaperQuestionIndex.Item> leaves) {
+        if (degraded != null && leaves != null && !leaves.isEmpty()) {
+            degraded.addAll(leaves);
+        }
+    }
+
+    private static void normalizeRoutePageNumbers(List<GradeItem> part, int pageCount) {
+        if (part == null || part.isEmpty() || pageCount <= 0) {
+            return;
+        }
+        if (pageCount == 1) {
+            int fixed = 0;
+            for (GradeItem item : part) {
+                Integer page = item.getPageNumber();
+                if (page == null || page != 1) {
+                    item.setPageNumber(1);
+                    fixed++;
+                }
+            }
+            if (fixed > 0) {
+                log.warn("[分路批改] 剩余题目 {} 题页码为空或不是第 1 页，已纠正", fixed);
+            }
+            return;
+        }
+        int dropped = 0;
+        for (GradeItem item : part) {
+            Integer page = item.getPageNumber();
+            if (page != null && (page < 1 || page > pageCount)) {
+                item.setPageNumber(null);
+                dropped++;
+            }
+        }
+        if (dropped > 0) {
+            log.warn("[分路批改] 剩余题目 {} 题页码超出本次作答页范围(1~{}), 已置空", dropped, pageCount);
+        }
+    }
+
+    /**
+     * 按区块题数把试卷题目分成四组：
+     * 涂卡区选择题（纯文本）/ 非涂卡选择题（选择区裁切）/ 填空题（填空区裁切）/ 剩余题目（全部作答页）。
+     * 区块题数缺失时按题型回退。
+     */
+    static RouteSplit splitRouteLeaves(List<PaperQuestionIndex.Item> leaves, Integer choiceCount,
+                                       Integer blankCount, Set<String> cardChoiceIds) {
+        List<PaperQuestionIndex.Item> cardChoice = new ArrayList<>();
+        List<PaperQuestionIndex.Item> choiceCrop = new ArrayList<>();
+        List<PaperQuestionIndex.Item> blankCrop = new ArrayList<>();
+        List<PaperQuestionIndex.Item> remaining = new ArrayList<>();
+        if (leaves == null || leaves.isEmpty()) {
+            return new RouteSplit(cardChoice, choiceCrop, blankCrop, remaining);
+        }
+        List<PaperQuestionIndex.Item> choiceLeaves = new ArrayList<>();
+        List<PaperQuestionIndex.Item> blankLeaves = new ArrayList<>();
+        if (choiceCount != null || blankCount != null) {
+            int total = leaves.size();
+            int choiceSize = Math.max(0, choiceCount == null ? 0 : choiceCount);
+            int blankSize = Math.max(0, blankCount == null ? 0 : blankCount);
+            if (choiceSize > total) {
+                choiceSize = total;
+            }
+            if (choiceSize + blankSize > total) {
+                blankSize = total - choiceSize;
+            }
+            choiceLeaves.addAll(leaves.subList(0, choiceSize));
+            blankLeaves.addAll(leaves.subList(choiceSize, choiceSize + blankSize));
+            remaining.addAll(leaves.subList(choiceSize + blankSize, total));
+        } else {
+            for (PaperQuestionIndex.Item leaf : leaves) {
+                String type = StringUtils.defaultString(leaf.getQuestionType());
+                if (isChoiceType(type)) {
+                    choiceLeaves.add(leaf);
+                } else if (isBlankType(type)) {
+                    blankLeaves.add(leaf);
+                } else {
+                    remaining.add(leaf);
+                }
+            }
+        }
+        Set<String> cardIds = cardChoiceIds == null ? Set.of() : cardChoiceIds;
+        for (PaperQuestionIndex.Item leaf : choiceLeaves) {
+            if (cardIds.contains(leaf.getQuestionId())) {
+                cardChoice.add(leaf);
+            } else {
+                choiceCrop.add(leaf);
+            }
+        }
+        blankCrop.addAll(blankLeaves);
+        return new RouteSplit(cardChoice, choiceCrop, blankCrop, remaining);
+    }
+
+    private static boolean isChoiceType(String raw) {
+        if (StringUtils.isBlank(raw)) {
+            return false;
+        }
+        String t = raw.trim().toLowerCase();
+        return t.contains("选择") || t.contains("choice") || t.contains("单选")
+                || t.contains("多选") || t.equals("single") || t.equals("multiple") || t.equals("multi");
+    }
+
+    private static boolean isBlankType(String raw) {
+        if (StringUtils.isBlank(raw)) {
+            return false;
+        }
+        String t = raw.trim().toLowerCase();
+        return t.contains("填空") || t.contains("blank") || t.equals("fill");
+    }
+
+    record RouteSplit(List<PaperQuestionIndex.Item> cardChoice,
+                      List<PaperQuestionIndex.Item> choiceCrop,
+                      List<PaperQuestionIndex.Item> blankCrop,
+                      List<PaperQuestionIndex.Item> remaining) {
     }
 
     /**
@@ -648,6 +930,9 @@ public class GradingService {
             } else {
                 if (StringUtils.isBlank(g.getQuestionId())) {
                     g.setQuestionId(paperItem.getQuestionId());
+                }
+                if (StringUtils.isBlank(g.getQuestionNo())) {
+                    g.setQuestionNo(paperItem.getQuestionNo());
                 }
                 if (StringUtils.isBlank(g.getQuestionText())) {
                     g.setQuestionText(paperItem.getQuestionText());

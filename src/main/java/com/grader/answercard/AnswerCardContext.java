@@ -30,6 +30,15 @@ public class AnswerCardContext {
     /** 选择题的 qid 集合（无论是否作答，均走本地题号定位） */
     private Set<String> choiceQuestionIds = new LinkedHashSet<>();
 
+    /** 版面检测所在页（组内页码，从 1 开始） */
+    private Integer pageNumber;
+
+    /** 区块题数：选择题数量（切分边界）；null 表示未计数或计数失败 */
+    private Integer choiceCount;
+
+    /** 区块题数：填空题数量（切分边界）；null 表示未计数或计数失败 */
+    private Integer blankCount;
+
     public AnswerCardLayout layoutOfPage(int pageNo) {
         return layoutsByPage.get(pageNo);
     }

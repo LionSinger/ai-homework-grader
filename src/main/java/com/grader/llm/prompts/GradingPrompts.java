@@ -115,6 +115,65 @@ public final class GradingPrompts {
                 """.formatted(pageNo, questionListJson);
     }
 
+    /** 答题卡分路批改系统提示词 */
+    public static final String ROUTE_SYSTEM = """
+            你是一位资深阅卷专家。用户会提供某一条分路批改的题目信息 JSON 与对应作答材料
+            （涂卡区选择题的填涂答案、区块裁切图或全部作答页图片）。
+            请只批改用户下发的题目，不得新增、修改、合并或拆分题号，并只输出一个 JSON 数组。
+            输出中不可包含 Markdown 代码块标记、解释、注释或任何前后缀文字。
+            """;
+
+    /**
+     * 构建答题卡分路批改的用户提示词（涂卡选择题 / 区块裁切 / 剩余题目共用）。
+     *
+     * @param routeName         分路名称（如「涂卡区选择题」「选择题区」「填空题区」「剩余题目」）
+     * @param payloadJson       该分路题目信息 JSON
+     * @param cardAnswersJson   涂卡区学生作答 JSON；无则传 null
+     * @param requirePageNumber 是否要求模型输出 page_number
+     * @return 用户提示词；payloadJson 为空时返回 null
+     */
+    public static String buildRoutePrompt(String routeName, String payloadJson, String cardAnswersJson,
+                                          boolean requirePageNumber) {
+        if (payloadJson == null || payloadJson.isBlank()) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder(1024);
+        sb.append("# 分路批改：").append(routeName).append('\n')
+                .append("本次只批改下方题目，不得输出其它题号，也不得修改题号。\n")
+                .append("本批次没有试卷原卷图片；题干、题型、满分、标准答案、解题思路、给分细则")
+                .append("以下方「题目信息 JSON」为唯一依据，不要根据图片推测题目内容。\n\n");
+        if (cardAnswersJson != null && !cardAnswersJson.isBlank()) {
+            sb.append("学生涂卡作答（本地识别结果，是选择题作答的唯一依据）：\n")
+                    .append(cardAnswersJson).append("\n\n");
+        }
+        sb.append("题目信息 JSON：\n").append(payloadJson).append("\n\n");
+        sb.append("""
+                输出要求：
+                1. 只输出 JSON 数组，不要输出任何解释文字、不要使用 Markdown 代码块。
+                2. 每道题必须输出：question_id%s、student_answer、is_correct、answer_score、question_score、answer_analysis；
+                   is_correct 只能取 正确 / 部分正确 / 错误 / 未作答 之一；
+                   answer_score 为学生实际得分；question_score 为该题满分（题目信息已标注时原样照抄，未标注时按题型合理给出）；
+                   answer_analysis（本题判定依据）必须输出，不得省略、不得留空；
+                   错误或部分正确时输出 error_analysis（20 字以内，正确时输出空字符串）。
+                3. 学生未作答的题目：student_answer 输出空字符串，is_correct=未作答，answer_score=0。
+                4. 选择题依据题目信息中的标准答案与给分细则判定；涂卡区答案是学生作答的唯一依据，
+                   不要从图片中的涂卡区重复识别填涂结果。
+                5. 题目信息中的 solution（解题思路）与 grading_suggestion（给分细则）是判定对错与打分的依据：
+                   先按 solution 推导正确答案，再按 grading_suggestion 的给分点与扣分规则逐项核对。
+                6. answer_analysis 的语义是「判定学生作答对错并给分的依据」，不是解题思路，句式固定：
+                   - 客观题（选择/填空/判断）：学生的作答为{学生实际答案}，所以判定为{正确/错误/部分正确}，得{X}分
+                   - 主观题（解答/计算/证明/写作）：学生的作答{符合/部分符合/缺失}得分点{列出关键得分点}，所以判定为{正确/错误/部分正确}，得{X}分
+                   判定结论与得分必须与 is_correct、answer_score 一致。
+                7. 题干、标准答案、题型、分值等以题目信息 JSON 为准，不要输出 question_text、standard_answer、question_type 字段。
+                """.formatted(requirePageNumber ? "、page_number" : ""));
+        if (requirePageNumber) {
+            sb.append("8. page_number 不许省略、不许留空：取该题在本次作答图片左上角「第X页」标识中的 X（从 1 开始）。\n");
+        } else {
+            sb.append("8. 不要输出 page_number（本分路题目同属一页，系统会补齐）。\n");
+        }
+        return sb.toString();
+    }
+
     /** 模型输出格式异常时的重试追加段 */
     public static final String JSON_RETRY_SUFFIX = """
 

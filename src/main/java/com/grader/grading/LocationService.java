@@ -4,9 +4,12 @@ import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
 import com.grader.answercard.AnswerCardContext;
+import com.grader.answercard.AnswerCardCrop;
 import com.grader.answercard.AnswerCardImage;
+import com.grader.answercard.AnswerCardLayout;
 import com.grader.answercard.BboxPair;
 import com.grader.answercard.ChoiceQuestionLocator;
+import com.grader.answercard.ImageToolbox;
 import com.grader.file.FileStorageService;
 import com.grader.llm.ChatResult;
 import com.grader.llm.JsonSupport;
@@ -77,7 +80,9 @@ public class LocationService {
             String pagePath = storage.resolve(page.getStoragePath()).toString();
             // 1) 涂卡区选择题本地题号定位
             Set<String> handled = locateChoiceByCard(pageNo, onPage, cardContext);
-            // 2) 其余题目整页模型定位
+            // 2) 版面裁切块定位：无涂卡区时选择题区/填空题区走裁切图；有涂卡区时填空题区走裁切图
+            handled.addAll(locateByLayoutCrops(pageNo, onPage, locationModel, cardContext, handled));
+            // 3) 其余题目整页模型定位
             List<QuestionResult> remaining = onPage.stream()
                     .filter(q -> !handled.contains(q.getQuestionId()))
                     .toList();
@@ -91,6 +96,127 @@ public class LocationService {
                 log.warn("[留痕定位] 失败：groupId={}, 第{}页, 原因={}", group.getId(), pageNo, e.getMessage());
             }
         }
+    }
+
+    /**
+     * 按答题卡版面裁切块定位：
+     * - 无涂卡区时：选择题区裁切块定位选择题，填空题区裁切块定位填空题；
+     * - 有涂卡区时：填空题区裁切块定位填空题（选择题已由涂卡区本地定位）。
+     * 未命中裁切块坐标的题目不加入 handled，继续走整页定位兜底。
+     */
+    private Set<String> locateByLayoutCrops(int pageNo, List<QuestionResult> onPage, String locationModel,
+                                            AnswerCardContext ctx, Set<String> alreadyHandled) {
+        Set<String> handled = new LinkedHashSet<>();
+        if (ctx == null) {
+            return handled;
+        }
+        AnswerCardLayout layout = ctx.layoutOfPage(pageNo);
+        if (layout == null || !layout.hasCrop()) {
+            return handled;
+        }
+        // 无涂卡区时选择题走选择题区裁切；有涂卡区时选择题已由涂卡区本地定位
+        if (layout.getChoice() != null && !layout.hasCard()) {
+            List<QuestionResult> choices = onPage.stream()
+                    .filter(q -> !alreadyHandled.contains(q.getQuestionId()))
+                    .filter(q -> ctx.isChoiceQuestion(q.getQuestionId()) || isChoiceType(q.getQuestionType()))
+                    .toList();
+            if (!choices.isEmpty()) {
+                try {
+                    handled.addAll(locatePageWithCrop(pageNo, layout.getChoice(), choices, locationModel,
+                            ctx.isAnswerCardMode()));
+                } catch (Exception e) {
+                    log.warn("[留痕定位] 选择题区裁切定位失败：page={}, 原因={}", pageNo, e.getMessage());
+                }
+            }
+        }
+        if (layout.getBlank() != null) {
+            List<QuestionResult> blanks = onPage.stream()
+                    .filter(q -> !alreadyHandled.contains(q.getQuestionId()))
+                    .filter(q -> !handled.contains(q.getQuestionId()))
+                    .filter(q -> isBlankType(q.getQuestionType()))
+                    .toList();
+            if (!blanks.isEmpty()) {
+                try {
+                    handled.addAll(locatePageWithCrop(pageNo, layout.getBlank(), blanks, locationModel,
+                            ctx.isAnswerCardMode()));
+                } catch (Exception e) {
+                    log.warn("[留痕定位] 填空题区裁切定位失败：page={}, 原因={}", pageNo, e.getMessage());
+                }
+            }
+        }
+        return handled;
+    }
+
+    private Set<String> locatePageWithCrop(int pageNo, AnswerCardCrop crop, List<QuestionResult> questions,
+                                           String locationModel, boolean answerCardMode) {
+        Set<String> matched = new LinkedHashSet<>();
+        if (questions.isEmpty() || crop == null || crop.getModelImage() == null) {
+            return matched;
+        }
+        List<Map<String, Object>> list = buildLocationList(questions);
+        String userPrompt = GradingPrompts.buildLocationUserPrompt(JSON.toJSONString(list), pageNo);
+        String dataUri = ImageToolbox.toJpegDataUri(crop.getModelImage());
+        JSONArray array = fetchArray(locationModel, userPrompt, List.of(dataUri));
+        if (isDuplicated(questions, array, answerCardMode) && questions.size() >= 3) {
+            log.warn("[留痕定位] page={} 裁切块检测到大量重复定位框，追加格式要求重试一次", pageNo);
+            try {
+                JSONArray retried = fetchArray(locationModel,
+                        userPrompt + GradingPrompts.JSON_RETRY_SUFFIX, List.of(dataUri));
+                if (score(retried, answerCardMode) > score(array, answerCardMode)) {
+                    array = retried;
+                }
+            } catch (Exception e) {
+                log.warn("[留痕定位] 裁切块重复框重试失败，沿用首次结果：{}", e.getMessage());
+            }
+        }
+        Map<String, QuestionResult> byId = new LinkedHashMap<>();
+        for (QuestionResult q : questions) {
+            byId.put(q.getQuestionId(), q);
+        }
+        for (int i = 0; i < array.size(); i++) {
+            JSONObject item = array.getJSONObject(i);
+            if (item == null) {
+                continue;
+            }
+            String qid = firstText(item, "question_id", "questionId", "id");
+            QuestionResult q = byId.get(qid);
+            if (q == null) {
+                continue;
+            }
+            JSONArray localQ = resolveQBox(item, answerCardMode);
+            JSONArray localA = resolveABox(item, answerCardMode);
+            JSONArray pageQ = localQ == null ? null : crop.toPageBox(localQ);
+            JSONArray pageA = localA == null ? null : crop.toPageBox(localA);
+            if (pageQ != null) {
+                q.setQBbox(JSON.toJSONString(pageQ));
+            }
+            if (pageA != null) {
+                q.setABbox(JSON.toJSONString(pageA));
+            }
+            if (pageQ != null || pageA != null) {
+                matched.add(qid);
+            }
+        }
+        log.info("[留痕定位] page={}, 裁切定位题目数={}, 命中={}, answerCardMode={}",
+                pageNo, questions.size(), matched.size(), answerCardMode);
+        return matched;
+    }
+
+    private static boolean isChoiceType(String raw) {
+        if (StringUtils.isBlank(raw)) {
+            return false;
+        }
+        String t = raw.trim().toLowerCase();
+        return t.contains("选择") || t.contains("choice") || t.contains("单选")
+                || t.contains("多选") || t.equals("single") || t.equals("multiple") || t.equals("multi");
+    }
+
+    private static boolean isBlankType(String raw) {
+        if (StringUtils.isBlank(raw)) {
+            return false;
+        }
+        String t = raw.trim().toLowerCase();
+        return t.contains("填空") || t.contains("blank") || t.equals("fill");
     }
 
     private Set<String> locateChoiceByCard(int pageNo, List<QuestionResult> onPage, AnswerCardContext ctx) {
@@ -134,8 +260,7 @@ public class LocationService {
         return handled;
     }
 
-    private void locatePage(int pageNo, String pagePath, List<QuestionResult> questions,
-                            String locationModel, boolean answerCardMode) {
+    private List<Map<String, Object>> buildLocationList(List<QuestionResult> questions) {
         List<Map<String, Object>> list = new ArrayList<>();
         for (QuestionResult q : questions) {
             Map<String, Object> item = new LinkedHashMap<>();
@@ -144,6 +269,12 @@ public class LocationService {
             item.put("student_answer", StringUtils.defaultString(q.getStudentAnswer()));
             list.add(item);
         }
+        return list;
+    }
+
+    private void locatePage(int pageNo, String pagePath, List<QuestionResult> questions,
+                            String locationModel, boolean answerCardMode) {
+        List<Map<String, Object>> list = buildLocationList(questions);
         String userPrompt = GradingPrompts.buildLocationUserPrompt(JSON.toJSONString(list), pageNo);
         JSONArray array = fetchArray(locationModel, userPrompt, pagePath);
         Map<String, QuestionResult> byId = new LinkedHashMap<>();
@@ -190,13 +321,17 @@ public class LocationService {
     }
 
     private JSONArray fetchArray(String locationModel, String userPrompt, String pagePath) {
+        return fetchArray(locationModel, userPrompt, List.of(pagePath));
+    }
+
+    private JSONArray fetchArray(String locationModel, String userPrompt, List<String> imageSources) {
         try {
             ChatResult result = modelClient.chat(locationModel, GradingPrompts.LOCATION_SYSTEM,
-                    userPrompt, List.of(pagePath));
+                    userPrompt, imageSources);
             return JsonSupport.parseArray(result.getContent(), "坐标定位");
         } catch (RuntimeException first) {
             ChatResult retry = modelClient.chat(locationModel, GradingPrompts.LOCATION_SYSTEM,
-                    userPrompt + GradingPrompts.JSON_RETRY_SUFFIX, List.of(pagePath));
+                    userPrompt + GradingPrompts.JSON_RETRY_SUFFIX, imageSources);
             return JsonSupport.parseArray(retry.getContent(), "坐标定位");
         }
     }

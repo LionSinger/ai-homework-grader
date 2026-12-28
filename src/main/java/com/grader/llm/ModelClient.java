@@ -376,9 +376,7 @@ public class ModelClient {
         if (StringUtils.isBlank(config.model())) {
             throw new IllegalArgumentException("model 不能为空");
         }
-        if (imageSources == null || imageSources.isEmpty()) {
-            throw new IllegalArgumentException("至少需要一张图片");
-        }
+        // 允许纯文本调用（如答题卡涂卡区选择题分路不传图片）
     }
 
     /** 仅允许 http/https，并拒绝云厂商元数据地址（内网自建模型服务允许） */

@@ -36,4 +36,13 @@ class AnswerCardAlignmentTest {
         assertThat(AnswerCardProcessor.isChoiceType("single_choice")).isTrue();
         assertThat(AnswerCardProcessor.isChoiceType("填空题")).isFalse();
     }
+
+    @Test
+    void shouldCheckCardCellsUsableWithTailTolerance() {
+        assertThat(AnswerCardProcessor.isCardCellsUsable(55, java.util.List.of("1", "55"))).isTrue();
+        assertThat(AnswerCardProcessor.isCardCellsUsable(50, java.util.List.of("1", "55"))).isFalse();
+        assertThat(AnswerCardProcessor.isCardCellsUsable(60, java.util.List.of("1", "55"))).isTrue();
+        assertThat(AnswerCardProcessor.isCardCellsUsable(61, java.util.List.of("1", "55"))).isFalse();
+        assertThat(AnswerCardProcessor.isCardCellsUsable(55, java.util.List.of())).isFalse();
+    }
 }
